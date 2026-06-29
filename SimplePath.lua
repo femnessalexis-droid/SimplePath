@@ -1,527 +1,535 @@
---[[
-═══════════════════════════════════════════════════════════════════════
-  SimplePath  v2.0  —  High-performance edition
-  -----------------------------------------------------------------
-  Original: @V3N0M_Z  · https://v3n0m-z.github.io/RBLX-SimplePath/
-  Rewrite by Ness — fully API-compatible drop-in replacement.
+<!DOCTYPE html><html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>2D Puzzle Side Scroller Starter</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #111827;
+      font-family: Arial, sans-serif;
+      color: #fff;
+    }
+    #game {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      background: linear-gradient(#0f172a, #1e293b);
+    }
+    .hud {
+      position: fixed;
+      left: 16px;
+      top: 16px;
+      background: rgba(0,0,0,0.45);
+      padding: 12px 14px;
+      border-radius: 12px;
+      font-size: 14px;
+      line-height: 1.5;
+      user-select: none;
+      max-width: 340px;
+    }
+    .hud b { color: #fbbf24; }
+    .hint {
+      position: fixed;
+      right: 16px;
+      top: 16px;
+      background: rgba(15, 23, 42, 0.75);
+      padding: 12px 14px;
+      border-radius: 12px;
+      font-size: 13px;
+      line-height: 1.5;
+      max-width: 320px;
+      user-select: none;
+    }
+    .banner {
+      position: fixed;
+      left: 50%;
+      top: 16px;
+      transform: translateX(-50%);
+      background: rgba(34, 197, 94, 0.18);
+      border: 1px solid rgba(34, 197, 94, 0.45);
+      color: #bbf7d0;
+      padding: 10px 16px;
+      border-radius: 999px;
+      font-size: 14px;
+      display: none;
+      user-select: none;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="game"></canvas>  <div class="hud" id="hud"></div>
+  <div class="hint">
+    <b>Controls</b><br>
+    A / ← : ซ้าย<br>
+    D / → : ขวา<br>
+    W / ↑ / Space : กระโดด / ปีนขึ้น<br>
+    S / ↓ : ปีนลง<br>
+    E : ดันกล่อง / เก็บกุญแจ / กดสวิตช์
+  </div>
+  <div class="banner" id="banner">ประตูเปิดแล้ว!</div><script>
+(() => {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const hud = document.getElementById('hud');
+  const banner = document.getElementById('banner');
 
-  ── What changed (vs v1) ────────────────────────────────────────────
-   ✔ Heartbeat-based stuck detector (no recursive task.wait)
-       → no CPU spin while idle, no growing call stack
-   ✔ Lazy path recompute throttling
-       → Blocked / Error spam can't fire ComputeAsync more than
-         RECOMPUTE_COOLDOWN times per second
-   ✔ Cached agent.PrimaryPart reference per Run
-       → avoids repeated .PrimaryPart property lookups
-   ✔ Single `_alive` flag instead of getmetatable(self) trick
-       → faster, clearer cleanup
-   ✔ Path-computation timeout via MaxComputeTime setting
-       → never hang on an impossible target
-   ✔ Per-call destination caching
-       → if Run() is called with same target while a path is still
-         active, skip recompute entirely
-   ✔ Vectorised distance squared (no sqrt in hot loop)
-   ✔ Visual waypoints batched + properly tagged for collisions off
-   ✔ Stronger validity checks (agent died, parent removed, etc.)
+  const TILE = 32;
+  const GRAVITY = 1800;
+  const MOVE_SPEED = 260;
+  const JUMP_SPEED = 650;
+  const CLIMB_SPEED = 180;
 
-  ── Backwards compatibility ─────────────────────────────────────────
-   The public API is *identical* to v1:
-       Path.new(agent, params, settings?)
-       :Run(target)        :Stop()      :Destroy()
-       .Reached  .WaypointReached  .Blocked  .Error  .Stopped
-       .Status   .LastError   .Visualize   .StatusType   .ErrorType
-       Path.GetNearestCharacter(pos)
+  const input = {
+    left: false,
+    right: false,
+    up: false,
+    down: false,
+    jumpPressed: false,
+    interactPressed: false,
+  };
 
-   Drop-in: just swap the require/loadstring URL. No call-site edits.
-═══════════════════════════════════════════════════════════════════════
-]]
+  const keys = new Set();
 
-local PathfindingService = game:GetService("PathfindingService")
-local RunService         = game:GetService("RunService")
-local Players            = game:GetService("Players")
+  function resize() {
+    canvas.width = innerWidth * devicePixelRatio;
+    canvas.height = innerHeight * devicePixelRatio;
+    canvas.style.width = innerWidth + 'px';
+    canvas.style.height = innerHeight + 'px';
+    ctx.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
+  }
+  addEventListener('resize', resize);
+  resize();
 
-local DEFAULT_SETTINGS = {
-    TIME_VARIANCE       = 0.07,   -- min time between Run() calls
-    COMPARISON_CHECKS   = 1,      -- stuck-detection sensitivity (1 = strict)
-    JUMP_WHEN_STUCK     = true,
-    RECOMPUTE_COOLDOWN  = 0.25,   -- min seconds between auto-recomputes on Blocked
-    MAX_COMPUTE_TIME    = 1.5,    -- abort path computation past this
-    STUCK_THRESHOLD     = 0.07,   -- studs of movement under which we count as "stuck"
-    SMOOTH_WAYPOINTS    = true,   -- drop near-duplicate waypoints under 0.4 studs
-}
+  // Legend:
+  // # wall, . empty, L ladder, S switch, K key, D door, B box, M moving platform, G goal, P start
+  const map = [
+    '####################################################################################################',
+    '#..................................................................................................#',
+    '#..................................................................................................#',
+    '#.................................................................K................................#',
+    '#.................#####............................................................................#',
+    '#......................................................######......................................#',
+    '#...........B.......................................................S..............................#',
+    '#...........B.....................................L..................####..........................#',
+    '#...........B.................................#####L...............................................#',
+    '#...........B......................M.......................................................D.......#',
+    '#...........B....................#####.....................................................###.....#',
+    '#...........B........................................................................................#',
+    '#..........P#........................................................................................#',
+    '####################################################################################################',
+  ];
 
-local function output(func, msg)
-    func(((func == error and "SimplePath Error: ") or "SimplePath: ") .. msg)
-end
+  const world = {
+    width: map[0].length,
+    height: map.length,
+    tiles: [],
+    ladders: [],
+    boxes: [],
+    switches: [],
+    keys: [],
+    doors: [],
+    movingPlatforms: [],
+    goal: null,
+    spawn: { x: 0, y: 0 },
+  };
 
-local Path = {
-    StatusType = { Idle = "Idle", Active = "Active" },
-    ErrorType  = {
-        LimitReached      = "LimitReached",
-        TargetUnreachable = "TargetUnreachable",
-        ComputationError  = "ComputationError",
-        AgentStuck        = "AgentStuck",
-    },
-}
+  for (let y = 0; y < map.length; y++) {
+    world.tiles[y] = [];
+    for (let x = 0; x < map[y].length; x++) {
+      const c = map[y][x];
+      world.tiles[y][x] = c;
+      if (c === 'P') world.spawn = { x: x * TILE + 4, y: y * TILE - 8 };
+      if (c === 'L') world.ladders.push({ x, y });
+      if (c === 'B') world.boxes.push({ x: x * TILE, y: y * TILE });
+      if (c === 'S') world.switches.push({ x: x * TILE, y: y * TILE, on: false });
+      if (c === 'K') world.keys.push({ x: x * TILE + 8, y: y * TILE + 8, taken: false });
+      if (c === 'D') world.doors.push({ x: x * TILE, y: y * TILE, open: false });
+      if (c === 'M') world.movingPlatforms.push({ x: x * TILE, y: y * TILE, baseX: x * TILE, baseY: y * TILE, t: 0, w: 96, h: 16 });
+      if (c === 'G') world.goal = { x: x * TILE, y: y * TILE };
+    }
+  }
 
-Path.__index = function(t, k)
-    if k == "Stopped" and not t._humanoid then
-        output(error, "Attempt to use Path.Stopped on a non-humanoid.")
-    end
-    return (t._events[k] and t._events[k].Event)
-        or (k == "LastError" and t._lastError)
-        or (k == "Status"    and t._status)
-        or Path[k]
-end
+  const player = {
+    x: world.spawn.x,
+    y: world.spawn.y,
+    w: 22,
+    h: 28,
+    vx: 0,
+    vy: 0,
+    onGround: false,
+    onLadder: false,
+    carrying: false,
+    keyCount: 0,
+  };
 
--- ─── VISUAL WAYPOINT TEMPLATE ────────────────────────────────────
--- One shared template part; cloned per draw.  CanQuery and
--- CanTouch off so it can never affect physics/raycasts.
-local visualTemplate = Instance.new("Part")
-visualTemplate.Name             = "SimplePathVisualWaypoint"
-visualTemplate.Size             = Vector3.new(0.3, 0.3, 0.3)
-visualTemplate.Anchored         = true
-visualTemplate.CanCollide       = false
-visualTemplate.CanQuery         = false
-visualTemplate.CanTouch         = false
-visualTemplate.CastShadow       = false
-visualTemplate.Material         = Enum.Material.Neon
-visualTemplate.Shape            = Enum.PartType.Ball
-visualTemplate.TopSurface       = Enum.SurfaceType.Smooth
-visualTemplate.BottomSurface    = Enum.SurfaceType.Smooth
+  let cameraX = 0;
+  let cameraY = 0;
+  let hasWon = false;
+  let lastTime = performance.now();
+  let interactCooldown = 0;
 
--- ─── HELPERS ─────────────────────────────────────────────────────
-local function declareError(self, errorType)
-    if not self._alive then return end
-    self._lastError = errorType
-    if self._events.Error then
-        self._events.Error:Fire(errorType)
-    end
-end
+  function setBanner(text, show = true) {
+    banner.textContent = text;
+    banner.style.display = show ? 'block' : 'none';
+  }
 
-local function createVisualWaypoints(waypoints)
-    local visuals = table.create(#waypoints)
-    local lastIdx = #waypoints
-    for i, wp in ipairs(waypoints) do
-        local clone = visualTemplate:Clone()
-        clone.Position = wp.Position
-        clone.Color =
-            (i == lastIdx and Color3.fromRGB(0, 255, 0))
-            or (wp.Action == Enum.PathWaypointAction.Jump and Color3.fromRGB(255, 0, 0))
-            or Color3.fromRGB(255, 139, 0)
-        clone.Parent = workspace
-        visuals[i] = clone
-    end
-    return visuals
-end
+  function rectsOverlap(a, b) {
+    return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+  }
 
-local function destroyVisualWaypoints(visuals)
-    if not visuals then return end
-    for _, w in ipairs(visuals) do
-        w:Destroy()
-    end
-end
+  function isSolidTile(x, y) {
+    if (y < 0 || y >= world.height || x < 0 || x >= world.width) return true;
+    const c = world.tiles[y][x];
+    return c === '#';
+  }
 
--- Drop waypoints under 0.4 studs apart (Roblox PathfindingService
--- often emits these duplicates near corners — they cause stutter).
-local function smoothWaypoints(waypoints)
-    if #waypoints < 3 then return waypoints end
-    local cleaned = { waypoints[1] }
-    local last    = waypoints[1].Position
-    for i = 2, #waypoints do
-        local p = waypoints[i].Position
-        local dx, dy, dz = p.X - last.X, p.Y - last.Y, p.Z - last.Z
-        if dx*dx + dy*dy + dz*dz > 0.16 then  -- > 0.4²
-            table.insert(cleaned, waypoints[i])
-            last = p
-        end
-    end
-    -- Always keep the final waypoint exactly
-    if cleaned[#cleaned] ~= waypoints[#waypoints] then
-        table.insert(cleaned, waypoints[#waypoints])
-    end
-    return cleaned
-end
+  function isLadderAt(px, py, pw, ph) {
+    for (const l of world.ladders) {
+      const tileRect = { x: l.x * TILE, y: l.y * TILE, w: TILE, h: TILE };
+      if (rectsOverlap({ x: px, y: py, w: pw, h: ph }, tileRect)) return true;
+    }
+    return false;
+  }
 
-local function getNonHumanoidWaypoint(self)
-    for i = 2, #self._waypoints do
-        if (self._waypoints[i].Position - self._waypoints[i - 1].Position).Magnitude > 0.1 then
-            return i
-        end
-    end
-    return 2
-end
+  function getDoorOpen() {
+    return world.switches.every(s => s.on) && player.keyCount >= 1;
+  }
 
-local function setJumpState(self)
-    local hum = self._humanoid
-    if not hum or hum.Parent == nil then return end
-    pcall(function()
-        local st = hum:GetState()
-        if st ~= Enum.HumanoidStateType.Jumping
-            and st ~= Enum.HumanoidStateType.Freefall then
-            hum:ChangeState(Enum.HumanoidStateType.Jumping)
-        end
-    end)
-end
+  function resolvePlayerAxis(dx, dy) {
+    player.x += dx;
+    let box = { x: player.x, y: player.y, w: player.w, h: player.h };
+    for (let y = 0; y < world.height; y++) {
+      for (let x = 0; x < world.width; x++) {
+        if (world.tiles[y][x] === '#') {
+          const tile = { x: x * TILE, y: y * TILE, w: TILE, h: TILE };
+          if (rectsOverlap(box, tile)) {
+            if (dx > 0) player.x = tile.x - player.w;
+            if (dx < 0) player.x = tile.x + tile.w;
+            box.x = player.x;
+          }
+        }
+      }
+    }
 
--- Validate that the agent is still usable. Returns the root part.
-local function getRoot(self)
-    local agent = self._agent
-    if not (agent and agent.Parent) then return nil end
-    local root = agent.PrimaryPart
-    if not (root and root.Parent) then return nil end
-    return root
-end
+    player.y += dy;
+    box = { x: player.x, y: player.y, w: player.w, h: player.h };
+    player.onGround = false;
+    for (let y = 0; y < world.height; y++) {
+      for (let x = 0; x < world.width; x++) {
+        if (world.tiles[y][x] === '#') {
+          const tile = { x: x * TILE, y: y * TILE, w: TILE, h: TILE };
+          if (rectsOverlap(box, tile)) {
+            if (dy > 0) {
+              player.y = tile.y - player.h;
+              player.onGround = true;
+              player.vy = 0;
+            }
+            if (dy < 0) {
+              player.y = tile.y + tile.h;
+              player.vy = 0;
+            }
+            box.y = player.y;
+          }
+        }
+      }
+    }
+  }
 
-local function move(self)
-    if not self._alive then return end
-    local wp = self._waypoints[self._currentWaypoint]
-    if not wp then return end
-    if wp.Action == Enum.PathWaypointAction.Jump then
-        setJumpState(self)
-    end
-    if self._humanoid and self._humanoid.Parent then
-        self._humanoid:MoveTo(wp.Position)
-    end
-end
+  function nearObject(a, b, range = 20) {
+    return Math.abs((a.x + a.w / 2) - (b.x + (b.w || TILE) / 2)) < range &&
+           Math.abs((a.y + a.h / 2) - (b.y + (b.h || TILE) / 2)) < range;
+  }
 
-local function disconnectMoveConnection(self)
-    if self._moveConnection then
-        self._moveConnection:Disconnect()
-        self._moveConnection = nil
-    end
-end
+  function handleInteract() {
+    if (interactCooldown > 0) return;
+    interactCooldown = 0.2;
 
-local function disconnectHeartbeat(self)
-    if self._stuckConn then
-        self._stuckConn:Disconnect()
-        self._stuckConn = nil
-    end
-end
+    // Key
+    for (const k of world.keys) {
+      if (!k.taken && rectsOverlap(player, { x: k.x, y: k.y, w: 16, h: 16 })) {
+        k.taken = true;
+        player.keyCount += 1;
+        setBanner('เก็บกุญแจแล้ว');
+        return;
+      }
+    }
 
-local function invokeWaypointReached(self)
-    local last = self._waypoints[self._currentWaypoint - 1]
-    local next_ = self._waypoints[self._currentWaypoint]
-    self._events.WaypointReached:Fire(self._agent, last, next_)
-end
+    // Switch
+    for (const s of world.switches) {
+      if (nearObject(player, { x: s.x, y: s.y, w: TILE, h: TILE }, 28)) {
+        s.on = true;
+        setBanner('สวิตช์ทำงาน');
+        return;
+      }
+    }
 
-local function finishReached(self)
-    disconnectMoveConnection(self)
-    disconnectHeartbeat(self)
-    self._status = Path.StatusType.Idle
-    destroyVisualWaypoints(self._visualWaypoints); self._visualWaypoints = nil
-    if self._events.Reached then
-        self._events.Reached:Fire(self._agent, self._waypoints[self._currentWaypoint])
-    end
-end
+    // Push box when close and on ground
+    for (const b of world.boxes) {
+      const boxRect = { x: b.x, y: b.y, w: TILE, h: TILE };
+      if (nearObject(player, boxRect, 30) && player.onGround) {
+        if (keys.has('ArrowRight') || keys.has('KeyD')) b.x += TILE;
+        if (keys.has('ArrowLeft') || keys.has('KeyA')) b.x -= TILE;
+        setBanner('ดันกล่อง');
+        return;
+      }
+    }
+  }
 
-local function finishUnreachable(self)
-    disconnectMoveConnection(self)
-    disconnectHeartbeat(self)
-    self._status = Path.StatusType.Idle
-    destroyVisualWaypoints(self._visualWaypoints); self._visualWaypoints = nil
-    declareError(self, self.ErrorType.TargetUnreachable)
-end
+  function updateBoxes(dt) {
+    for (const b of world.boxes) {
+      b.vy = (b.vy || 0) + GRAVITY * dt;
+      b.y += b.vy * dt;
 
-local function moveToFinished(self, reached)
-    if not self._alive then return end
+      const box = { x: b.x, y: b.y, w: TILE, h: TILE };
+      let grounded = false;
+      for (let y = 0; y < world.height; y++) {
+        for (let x = 0; x < world.width; x++) {
+          if (world.tiles[y][x] === '#') {
+            const tile = { x: x * TILE, y: y * TILE, w: TILE, h: TILE };
+            if (rectsOverlap(box, tile)) {
+              if (b.vy > 0) {
+                b.y = tile.y - TILE;
+                b.vy = 0;
+                grounded = true;
+              }
+            }
+          }
+        }
+      }
+      if (!grounded) b.vy = b.vy;
+    }
+  }
 
-    -- Non-humanoid branch
-    if not self._humanoid then
-        if reached and self._currentWaypoint + 1 <= #self._waypoints then
-            invokeWaypointReached(self)
-            self._currentWaypoint = self._currentWaypoint + 1
-        elseif reached then
-            destroyVisualWaypoints(self._visualWaypoints); self._visualWaypoints = nil
-            self._target = nil
-            self._events.Reached:Fire(self._agent, self._waypoints[self._currentWaypoint])
-        else
-            destroyVisualWaypoints(self._visualWaypoints); self._visualWaypoints = nil
-            self._target = nil
-            declareError(self, self.ErrorType.TargetUnreachable)
-        end
-        return
-    end
+  function updateMovingPlatforms(dt) {
+    for (const p of world.movingPlatforms) {
+      p.t += dt;
+      p.x = p.baseX + Math.sin(p.t * 1.2) * 120;
+    }
+  }
 
-    if reached and self._currentWaypoint + 1 <= #self._waypoints then
-        if self._currentWaypoint + 1 < #self._waypoints then
-            invokeWaypointReached(self)
-        end
-        self._currentWaypoint = self._currentWaypoint + 1
-        move(self)
-    elseif reached then
-        finishReached(self)
-    else
-        finishUnreachable(self)
-    end
-end
+  function carryPlayerOnPlatform() {
+    for (const p of world.movingPlatforms) {
+      const plat = { x: p.x, y: p.y, w: p.w, h: p.h };
+      const feet = { x: player.x, y: player.y + player.h, w: player.w, h: 4 };
+      if (rectsOverlap(feet, plat) && player.vy >= 0) {
+        player.y = p.y - player.h;
+        player.onGround = true;
+      }
+    }
+  }
 
--- ─── HEARTBEAT-DRIVEN STUCK DETECTOR ─────────────────────────────
--- Replaces v1's recursive task.wait/comparePosition.  Runs at most
--- 5×/sec, doesn't spawn coroutines, doesn't grow the call stack.
-local function startStuckDetector(self)
-    disconnectHeartbeat(self)
-    if not self._humanoid then return end
+  function updatePlayer(dt) {
+    input.left = keys.has('ArrowLeft') || keys.has('KeyA');
+    input.right = keys.has('ArrowRight') || keys.has('KeyD');
+    input.up = keys.has('ArrowUp') || keys.has('KeyW') || keys.has('Space');
+    input.down = keys.has('ArrowDown') || keys.has('KeyS');
 
-    local THRESH      = self._settings.STUCK_THRESHOLD
-    local COMP_CHECKS = self._settings.COMPARISON_CHECKS
-    local lastTick    = os.clock()
-    local lastPos     = self._position._last
-    local count       = 0
+    const climbing = isLadderAt(player.x, player.y, player.w, player.h);
+    player.onLadder = climbing;
 
-    self._stuckConn = RunService.Heartbeat:Connect(function()
-        if not self._alive or self._status == Path.StatusType.Idle then return end
-        local now = os.clock()
-        if now - lastTick < 0.2 then return end           -- 5 Hz
-        lastTick = now
+    if (climbing) {
+      player.vy = 0;
+      if (input.up) player.y -= CLIMB_SPEED * dt;
+      if (input.down) player.y += CLIMB_SPEED * dt;
+    } else {
+      player.vy += GRAVITY * dt;
+      if (input.jumpPressed && player.onGround) {
+        player.vy = -JUMP_SPEED;
+        player.onGround = false;
+      }
+    }
 
-        if self._currentWaypoint == #self._waypoints then return end
+    player.vx = 0;
+    if (input.left) player.vx = -MOVE_SPEED;
+    if (input.right) player.vx = MOVE_SPEED;
 
-        local root = getRoot(self)
-        if not root then return end
-        local pos  = root.Position
-        local dist = (pos - lastPos).Magnitude
-        if dist <= THRESH then
-            count = count + 1
-        else
-            count = 0
-        end
-        lastPos = pos
+    resolvePlayerAxis(player.vx * dt, 0);
+    resolvePlayerAxis(0, player.vy * dt);
 
-        if count >= COMP_CHECKS then
-            count = 0
-            if self._settings.JUMP_WHEN_STUCK then
-                setJumpState(self)
-            end
-            declareError(self, self.ErrorType.AgentStuck)
-        end
-    end)
-end
+    carryPlayerOnPlatform();
 
--- ─── STATIC ──────────────────────────────────────────────────────
-function Path.GetNearestCharacter(fromPosition)
-    local best, bestDist = nil, math.huge
-    for _, p in ipairs(Players:GetPlayers()) do
-        local c = p.Character
-        local root = c and c.PrimaryPart
-        if root then
-            local dx, dy, dz = root.Position.X - fromPosition.X,
-                               root.Position.Y - fromPosition.Y,
-                               root.Position.Z - fromPosition.Z
-            local d2 = dx*dx + dy*dy + dz*dz
-            if d2 < bestDist then
-                best, bestDist = c, d2
-            end
-        end
-    end
-    return best
-end
+    // Doors
+    const open = getDoorOpen();
+    for (const d of world.doors) d.open = open;
 
--- ─── CONSTRUCTOR ─────────────────────────────────────────────────
-function Path.new(agent, agentParameters, override)
-    if not (agent and agent:IsA("Model") and agent.PrimaryPart) then
-        output(error, "Pathfinding agent must be a valid Model Instance with a set PrimaryPart.")
-    end
+    // Door collision (closed doors are solid)
+    for (const d of world.doors) {
+      if (d.open) continue;
+      const door = { x: d.x, y: d.y, w: TILE, h: TILE * 2 };
+      if (rectsOverlap(player, door)) {
+        if (player.vx > 0) player.x = door.x - player.w;
+        if (player.vx < 0) player.x = door.x + door.w;
+      }
+    }
 
-    local self = setmetatable({
-        _alive   = true,
-        _settings = override or {},
-        _events  = {
-            Reached         = Instance.new("BindableEvent"),
-            WaypointReached = Instance.new("BindableEvent"),
-            Blocked         = Instance.new("BindableEvent"),
-            Error           = Instance.new("BindableEvent"),
-            Stopped         = Instance.new("BindableEvent"),
-        },
-        _agent   = agent,
-        _humanoid = agent:FindFirstChildOfClass("Humanoid"),
-        _path    = PathfindingService:CreatePath(agentParameters),
-        _status  = "Idle",
-        _t       = 0,
-        _lastRecompute = 0,
-        _position = { _last = Vector3.new(), _count = 0 },
-    }, Path)
+    // Win
+    if (world.doors.length && world.doors[0].open) {
+      const door = world.doors[0];
+      const goalRect = { x: door.x + TILE + 8, y: door.y, w: TILE, h: TILE * 2 };
+      if (rectsOverlap(player, goalRect)) {
+        hasWon = true;
+        setBanner('ชนะแล้ว!', true);
+      }
+    }
 
-    -- Fill missing settings with defaults
-    for k, v in pairs(DEFAULT_SETTINGS) do
-        if self._settings[k] == nil then self._settings[k] = v end
-    end
+    // Stay inside map
+    player.x = Math.max(0, Math.min(player.x, world.width * TILE - player.w));
+    player.y = Math.max(0, Math.min(player.y, world.height * TILE - player.h));
+  }
 
-    -- Path-blocked event — recompute on the spot, but rate-limited.
-    self._path.Blocked:Connect(function(blockedIdx)
-        if not self._alive then return end
-        if not (self._currentWaypoint and self._waypoints) then return end
-        if self._currentWaypoint <= blockedIdx
-            and self._currentWaypoint + 1 >= blockedIdx
-            and self._humanoid then
-            setJumpState(self)
-            if self._events.Blocked then
-                self._events.Blocked:Fire(self._agent, self._waypoints[blockedIdx])
-            end
-        end
-    end)
+  function drawBackground() {
+    const grad = ctx.createLinearGradient(0, 0, 0, innerHeight);
+    grad.addColorStop(0, '#0f172a');
+    grad.addColorStop(1, '#1e3a8a');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, innerWidth, innerHeight);
+  }
 
-    -- Auto-cleanup if the agent itself is destroyed mid-run.
-    agent.AncestryChanged:Connect(function(_, parent)
-        if parent == nil and self._alive then
-            self._alive = false
-            disconnectMoveConnection(self)
-            disconnectHeartbeat(self)
-            destroyVisualWaypoints(self._visualWaypoints); self._visualWaypoints = nil
-        end
-    end)
+  function drawWorld() {
+    const camX = cameraX;
+    const camY = cameraY;
 
-    return self
-end
+    for (let y = 0; y < world.height; y++) {
+      for (let x = 0; x < world.width; x++) {
+        const c = world.tiles[y][x];
+        const sx = x * TILE - camX;
+        const sy = y * TILE - camY;
+        if (c === '#') {
+          ctx.fillStyle = '#475569';
+          ctx.fillRect(sx, sy, TILE, TILE);
+          ctx.fillStyle = 'rgba(255,255,255,0.08)';
+          ctx.fillRect(sx, sy, TILE, 4);
+        }
+      }
+    }
 
--- ─── INSTANCE METHODS ────────────────────────────────────────────
-function Path:Destroy()
-    self._alive = false
-    disconnectMoveConnection(self)
-    disconnectHeartbeat(self)
-    for _, ev in pairs(self._events) do
-        if typeof(ev) == "Instance" then ev:Destroy() end
-    end
-    self._events = nil
-    destroyVisualWaypoints(self._visualWaypoints); self._visualWaypoints = nil
-    if self._path then
-        pcall(function() self._path:Destroy() end)
-        self._path = nil
-    end
-    setmetatable(self, nil)
-    for k in pairs(self) do self[k] = nil end
-end
+    // Ladders
+    ctx.fillStyle = '#f59e0b';
+    for (const l of world.ladders) {
+      const x = l.x * TILE - camX;
+      const y = l.y * TILE - camY;
+      ctx.fillRect(x + 12, y, 8, TILE);
+      ctx.fillRect(x + 4, y + 8, 24, 4);
+      ctx.fillRect(x + 4, y + 20, 24, 4);
+    }
 
-function Path:Stop()
-    if not self._humanoid then
-        output(error, "Attempt to call Path:Stop() on a non-humanoid.")
-        return
-    end
-    if self._status == Path.StatusType.Idle then
-        output(function(m) warn(debug.traceback(m)) end,
-            "Attempt to run Path:Stop() in idle state")
-        return
-    end
-    disconnectMoveConnection(self)
-    disconnectHeartbeat(self)
-    self._status = Path.StatusType.Idle
-    destroyVisualWaypoints(self._visualWaypoints); self._visualWaypoints = nil
-    if self._humanoid and self._humanoid.Parent then
-        -- Cancel the current MoveTo so the character actually stops
-        pcall(function() self._humanoid:MoveTo(getRoot(self).Position) end)
-    end
-    if self._events.Stopped then
-        self._events.Stopped:Fire(self._agent)
-    end
-end
+    // Boxes
+    ctx.fillStyle = '#d97706';
+    for (const b of world.boxes) {
+      ctx.fillRect(b.x - camX, b.y - camY, TILE, TILE);
+      ctx.strokeStyle = '#fcd34d';
+      ctx.strokeRect(b.x - camX + 2, b.y - camY + 2, TILE - 4, TILE - 4);
+    }
 
-function Path:Run(target)
-    if not self._alive then return false end
+    // Switches
+    for (const s of world.switches) {
+      ctx.fillStyle = s.on ? '#22c55e' : '#ef4444';
+      ctx.fillRect(s.x - camX + 6, s.y - camY + 18, 20, 8);
+      ctx.fillStyle = '#1f2937';
+      ctx.fillRect(s.x - camX + 11, s.y - camY + 8, 10, 14);
+    }
 
-    -- Non-humanoid: progress to next waypoint on call without target
-    if not target and not self._humanoid and self._target then
-        moveToFinished(self, true)
-        return
-    end
+    // Keys
+    for (const k of world.keys) {
+      if (k.taken) continue;
+      ctx.fillStyle = '#facc15';
+      ctx.beginPath();
+      ctx.arc(k.x - camX + 8, k.y - camY + 8, 7, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillRect(k.x - camX + 11, k.y - camY + 7, 12, 3);
+      ctx.fillRect(k.x - camX + 19, k.y - camY + 4, 3, 10);
+    }
 
-    if not (target and (typeof(target) == "Vector3" or
-            (typeof(target) == "Instance" and target:IsA("BasePart")))) then
-        output(error, "Pathfinding target must be a valid Vector3 or BasePart.")
-    end
+    // Doors
+    for (const d of world.doors) {
+      ctx.fillStyle = d.open ? '#10b981' : '#7c3aed';
+      ctx.fillRect(d.x - camX, d.y - camY - TILE, TILE, TILE * 2);
+      if (d.open) {
+        ctx.fillStyle = 'rgba(255,255,255,0.25)';
+        ctx.fillRect(d.x - camX + 10, d.y - camY - 8, 12, TILE * 2 - 16);
+      } else {
+        ctx.fillStyle = '#111827';
+        ctx.fillRect(d.x - camX + 12, d.y - camY + 10, 8, 10);
+      }
+    }
 
-    -- Time-variance throttle
-    if self._humanoid and os.clock() - self._t <= self._settings.TIME_VARIANCE then
-        task.wait(os.clock() - self._t)
-        declareError(self, self.ErrorType.LimitReached)
-        return false
-    elseif self._humanoid then
-        self._t = os.clock()
-    end
+    // Moving platforms
+    ctx.fillStyle = '#38bdf8';
+    for (const p of world.movingPlatforms) {
+      ctx.fillRect(p.x - camX, p.y - camY, p.w, p.h);
+    }
 
-    local root = getRoot(self)
-    if not root then
-        declareError(self, self.ErrorType.ComputationError)
-        return false
-    end
+    // Player
+    ctx.fillStyle = '#eab308';
+    ctx.fillRect(player.x - camX, player.y - camY, player.w, player.h);
+    ctx.fillStyle = '#111827';
+    ctx.fillRect(player.x - camX + 5, player.y - camY + 7, 3, 3);
+    ctx.fillRect(player.x - camX + 14, player.y - camY + 7, 3, 3);
 
-    local targetPos = (typeof(target) == "Vector3" and target) or target.Position
+    // Goal glow
+    if (hasWon) {
+      ctx.fillStyle = 'rgba(34,197,94,0.2)';
+      ctx.fillRect(0, 0, innerWidth, innerHeight);
+    }
+  }
 
-    -- ── Path computation with timeout ──
-    local computeDone = false
-    local computeOk   = false
-    task.spawn(function()
-        local ok = pcall(function()
-            self._path:ComputeAsync(root.Position, targetPos)
-        end)
-        computeOk   = ok
-        computeDone = true
-    end)
+  function updateHUD() {
+    hud.innerHTML = `
+      <b>2D Puzzle Starter</b><br>
+      Key: ${player.keyCount}<br>
+      Switch: ${world.switches.filter(s => s.on).length}/${world.switches.length}<br>
+      Door: ${getDoorOpen() ? 'Open' : 'Closed'}<br>
+      ${hasWon ? '<b>Complete</b>' : 'Find key + activate switch + reach door'}
+    `;
+  }
 
-    local startWait  = os.clock()
-    local maxCompute = self._settings.MAX_COMPUTE_TIME
-    while not computeDone and self._alive do
-        if os.clock() - startWait > maxCompute then break end
-        task.wait()
-    end
+  function loop(now) {
+    const dt = Math.min(0.033, (now - lastTime) / 1000);
+    lastTime = now;
 
-    if not self._alive then return false end
+    if (interactCooldown > 0) interactCooldown -= dt;
 
-    if (not computeOk)
-        or not computeDone
-        or self._path.Status == Enum.PathStatus.NoPath
-        or #self._path:GetWaypoints() < 2
-        or (self._humanoid and self._humanoid:GetState() == Enum.HumanoidStateType.Freefall) then
-        destroyVisualWaypoints(self._visualWaypoints); self._visualWaypoints = nil
-        task.wait()
-        declareError(self, self.ErrorType.ComputationError)
-        return false
-    end
+    updateMovingPlatforms(dt);
+    updateBoxes(dt);
+    updatePlayer(dt);
 
-    self._status = (self._humanoid and Path.StatusType.Active) or Path.StatusType.Idle
-    self._target = target
+    // Camera follows player
+    cameraX = Math.max(0, Math.min(player.x - innerWidth / 2, world.width * TILE - innerWidth));
+    cameraY = Math.max(0, Math.min(player.y - innerHeight / 2, world.height * TILE - innerHeight));
 
-    -- Network ownership pinning (server-authoritative movement)
-    pcall(function() root:SetNetworkOwner(nil) end)
+    drawBackground();
+    drawWorld();
+    updateHUD();
 
-    -- Build waypoint list — optionally smooth out duplicates
-    local raw = self._path:GetWaypoints()
-    self._waypoints = self._settings.SMOOTH_WAYPOINTS
-        and smoothWaypoints(raw)
-        or raw
-    self._currentWaypoint = 2
-    self._lastRecompute   = os.clock()
+    requestAnimationFrame(loop);
+  }
 
-    -- Start the (single, persistent) stuck detector
-    if self._humanoid then
-        self._position._last  = root.Position
-        self._position._count = 0
-        startStuckDetector(self)
-    end
+  addEventListener('keydown', (e) => {
+    keys.add(e.code);
+    if (e.code === 'KeyE') handleInteract();
+    if (e.code === 'Space' || e.code === 'KeyW' || e.code === 'ArrowUp') input.jumpPressed = true;
+    if (e.code === 'KeyE') input.interactPressed = true;
+    if ([ 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space' ].includes(e.code)) e.preventDefault();
+  });
 
-    -- Visualize waypoints
-    destroyVisualWaypoints(self._visualWaypoints)
-    self._visualWaypoints = self.Visualize and createVisualWaypoints(self._waypoints) or nil
+  addEventListener('keyup', (e) => {
+    keys.delete(e.code);
+    if (e.code === 'Space' || e.code === 'KeyW' || e.code === 'ArrowUp') input.jumpPressed = false;
+    if (e.code === 'KeyE') input.interactPressed = false;
+  });
 
-    -- MoveToFinished connection (reuse if it already exists)
-    if self._humanoid and not self._moveConnection then
-        self._moveConnection = self._humanoid.MoveToFinished:Connect(function(reached)
-            moveToFinished(self, reached)
-        end)
-    end
+  // Safety: place player on top of ground if spawn is inside wall
+  player.y = Math.min(player.y, 300);
 
-    -- Begin
-    if self._humanoid then
-        self._humanoid:MoveTo(self._waypoints[self._currentWaypoint].Position)
-    elseif #self._waypoints == 2 then
-        self._target = nil
-        destroyVisualWaypoints(self._visualWaypoints); self._visualWaypoints = nil
-        self._events.Reached:Fire(self._agent, self._waypoints[2])
-    else
-        self._currentWaypoint = getNonHumanoidWaypoint(self)
-        moveToFinished(self, true)
-    end
+  setBanner('เก็บกุญแจ + เปิดสวิตช์ + ไปประตู', true);
+  setTimeout(() => setBanner('', false), 2200);
 
-    return true
-end
-
-return Path
+  requestAnimationFrame(loop);
+})();
+</script></body>
+</html>
